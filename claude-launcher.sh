@@ -20,23 +20,23 @@
 #
 # Claude Code refuses to use an ANTHROPIC_API_KEY that it has not been told to
 # trust, so every fresh sandbox stops at a "Detected a custom API key in your
-# environment / Do you want to use this API key?" prompt and never reaches the
-# model. Approvals live in $HOME/.claude.json and can only be written from the
+# environment / Do you want to use this API key?" prompt, whose default answer is
+# No. Approvals live in $HOME/.claude.json and can only be written from the
 # sandbox.
 #
-# Instead of answering that prompt, this launcher takes the credential out of
-# ANTHROPIC_API_KEY and hands it back through apiKeyHelper, which it passes to
-# Claude Code with --settings for this session. The CLI then reads the key from
-# the helper rather than spotting a stray environment variable, so there is
-# nothing to approve and nothing is written to a settings file.
+# This launcher pre-approves the OpenShell-managed placeholder in that file and
+# leaves ANTHROPIC_API_KEY in the environment, so Claude Code reads the key from
+# the variable and sends it as x-api-key only.
 #
-# The helper is session-scoped on purpose. A helper written into
-# ~/.claude/settings.json is shared state: a keyless launch would have to remove
-# it, and Claude Code reloads settings while it runs, so that removal can strip
-# the credential from a session that is already using it. --settings belongs to
-# one process, disappears with it, and outranks user, project and project-local
-# settings - only managed settings take precedence - so a repository's own
-# apiKeyHelper cannot shadow it either.
+# It deliberately does not hand the key over through apiKeyHelper: Claude Code
+# sends a helper value in both the x-api-key and Authorization headers, and an
+# OpenShell provider profile authorizes a credential in a single request
+# location. The extra Authorization header is then denied as
+# credential_placement_mismatch, and the agent retries forever. See
+# https://github.com/openkaiden/kaiden/issues/3415.
+#
+# Only OpenShell placeholders are approved. A real key supplied by the caller
+# keeps Claude Code's normal approval prompt.
 #
 # The launcher is installed in /usr/local/sbin, which precedes /usr/local/bin in
 # PATH, and execs the native binary at /usr/local/bin/claude. That path is what
@@ -47,38 +47,41 @@
 # point the launcher at a stub and observe what it forwards.
 set -eu
 
-# The helper command, as JSON for --settings. Claude Code runs it in a shell, so
-# the key is expanded there; only the command, never the key, goes on the command
-# line. The literal is not expanded here: the single quotes keep the \" the JSON
-# needs and the $ the helper needs.
-# shellcheck disable=SC2016
-SESSION_SETTINGS='{"apiKeyHelper":"printf %s \"$CLAUDE_API_KEY\""}'
+# Claude Code remembers an API key approval by the last 20 characters of the key.
+APPROVAL_LENGTH=20
 
-# Whether the caller brought its own settings. Adding a second --settings would
-# either be ignored or drop the caller's, and the caller's file may hold the
-# helper it wants to authenticate with.
-has_settings_flag() {
-    for arg in "$@"; do
-        case "${arg}" in
-            --settings|--settings=*) return 0 ;;
-        esac
-    done
-    return 1
+# Record an approval for the key in ~/.claude.json, dropping any earlier
+# rejection of the same key. The file is replaced atomically so a concurrent
+# session never reads a partial document. A missing jq or an unreadable file is
+# not fatal: the CLI then falls back to asking for approval.
+approve_placeholder() {
+    key=$1
+    [ -n "${HOME:-}" ] || return 0
+    config="${HOME}/.claude.json"
+    suffix=$(printf %s "${key}" | tail -c "${APPROVAL_LENGTH}")
+    [ -f "${config}" ] || printf '{}\n' > "${config}" || return 0
+    mode=$(stat -c %a "${config}" 2>/dev/null || printf 600)
+    tmp=$(mktemp "${config}.XXXXXX") || return 0
+    if jq --arg key "${suffix}" '
+        .customApiKeyResponses = (.customApiKeyResponses // {})
+        | .customApiKeyResponses.approved = (((.customApiKeyResponses.approved // []) | map(select(. != $key))) + [$key])
+        | .customApiKeyResponses.rejected = ((.customApiKeyResponses.rejected // []) | map(select(. != $key)))
+      ' "${config}" > "${tmp}" && chmod "${mode}" "${tmp}" && mv "${tmp}" "${config}"; then
+        return 0
+    fi
+    rm -f "${tmp}"
+    printf 'claude-launcher: could not pre-approve ANTHROPIC_API_KEY in %s\n' "${config}" >&2
+    return 0
 }
 
 # An explicit gateway token wins over the API key inside Claude Code; drop the
 # key so the CLI does not report an auth conflict.
 if [ -n "${ANTHROPIC_AUTH_TOKEN:-}" ]; then
     unset ANTHROPIC_API_KEY
-fi
-
-if [ -n "${ANTHROPIC_API_KEY:-}" ] && ! has_settings_flag "$@"; then
-    # Move the key behind the helper: the CLI must never see it in the
-    # environment, or it asks whether the key may be used.
-    CLAUDE_API_KEY=${ANTHROPIC_API_KEY}
-    export CLAUDE_API_KEY
-    unset ANTHROPIC_API_KEY
-    set -- --settings "${SESSION_SETTINGS}" "$@"
+elif [ -n "${ANTHROPIC_API_KEY:-}" ]; then
+    case "${ANTHROPIC_API_KEY}" in
+        openshell:resolve:*) approve_placeholder "${ANTHROPIC_API_KEY}" || true ;;
+    esac
 fi
 
 exec "${CLAUDE_REAL_EXECUTABLE:-/usr/local/bin/claude}" "$@"

@@ -44,19 +44,22 @@ grep -qx 'native=/usr/local/bin/claude' <<< "${layout}" \
 grep -qx 'renamed=no' <<< "${layout}" \
   || { echo "::error::the image still carries a renamed claude binary: ${layout}"; exit 1; }
 
-# Claude Code prompts for an ANTHROPIC_API_KEY it has not been told to trust.
-# The launcher moves the key to CLAUDE_API_KEY and passes an apiKeyHelper to the
-# CLI with --settings, so the helper is scoped to the session and nothing is
-# written to a settings file.
-key='openshell:resolve:env:ANTHROPIC_API_KEY'
-# The literal is the helper command as JSON, not something to expand here.
-# shellcheck disable=SC2016
-settings='{"apiKeyHelper":"printf %s \"$CLAUDE_API_KEY\""}'
+# Claude Code prompts on first use for an ANTHROPIC_API_KEY it has not been told
+# to trust, and the default answer is No. The launcher pre-approves the
+# OpenShell-managed placeholder in ~/.claude.json, which Claude Code matches by
+# the last 20 characters of the key, and leaves the key in the environment so
+# the CLI sends it as x-api-key only. It must not use apiKeyHelper: Claude Code
+# sends a helper value in both the x-api-key and Authorization headers, and
+# OpenShell denies the Authorization copy as credential_placement_mismatch
+# (kaiden#3415).
+key='openshell:resolve:env:v123456789012345678_ANTHROPIC_API_KEY'
+suffix="${key: -20}"
 
 # Run the launcher with the wrapped binary replaced by a stub that prints the
-# arguments it receives and the environment it inherits, so a test can see what
-# the CLI would get. Arguments before "--" are podman -e assignments, after it
-# are passed to claude.
+# arguments it receives, the environment it inherits, and the approval it wrote,
+# so a test can see what the CLI would get. Arguments before "--" are podman -e
+# assignments, after it are passed to claude. The stub runs inside the image, so
+# it uses the image's jq.
 launcher_dump() {
   local envs=()
   while [[ "$1" != "--" ]]; do envs+=(-e "$1"); shift; done
@@ -67,49 +70,86 @@ launcher_dump() {
 #!/bin/sh
 echo "argv:$*"
 env
+if [ -f "$HOME/.claude.json" ]; then
+  echo "approved:$(jq -c ".customApiKeyResponses.approved // []" "$HOME/.claude.json")"
+  echo "rejected:$(jq -c ".customApiKeyResponses.rejected // []" "$HOME/.claude.json")"
+fi
 STUB
       chmod +x /tmp/stub
       claude "$@"' sh "$@"
 }
 
+# The placeholder is approved in place and stays in ANTHROPIC_API_KEY: no extra
+# arguments, no helper, no CLAUDE_API_KEY.
 dump=$(launcher_dump ANTHROPIC_API_KEY="${key}" -- --dangerously-skip-permissions)
-grep -Fqx "argv:--settings ${settings} --dangerously-skip-permissions" <<< "${dump}" \
-  || { echo "::error::launcher did not pass the helper with --settings: $(grep '^argv:' <<< "${dump}")"; exit 1; }
-grep -qx "CLAUDE_API_KEY=${key}" <<< "${dump}" \
-  || { echo "::error::launcher did not move the key to CLAUDE_API_KEY"; exit 1; }
-if grep -q '^ANTHROPIC_API_KEY=' <<< "${dump}"; then
-  echo "::error::launcher left the key in ANTHROPIC_API_KEY"
+grep -Fqx 'argv:--dangerously-skip-permissions' <<< "${dump}" \
+  || { echo "::error::launcher changed the arguments: $(grep '^argv:' <<< "${dump}")"; exit 1; }
+grep -qx "ANTHROPIC_API_KEY=${key}" <<< "${dump}" \
+  || { echo "::error::launcher dropped ANTHROPIC_API_KEY from the environment"; exit 1; }
+grep -Fqx "approved:[\"${suffix}\"]" <<< "${dump}" \
+  || { echo "::error::launcher did not pre-approve the key: $(grep -E '^(approved|rejected):' <<< "${dump}")"; exit 1; }
+grep -Fqx 'rejected:[]' <<< "${dump}" \
+  || { echo "::error::launcher left the key rejected: $(grep '^rejected:' <<< "${dump}")"; exit 1; }
+if grep -q '^CLAUDE_API_KEY=' <<< "${dump}"; then
+  echo "::error::launcher moved the key to CLAUDE_API_KEY"
   exit 1
 fi
 
-# Nothing is written to disk: a user-level entry would be shared state that a
-# keyless launch has to undo, and Claude Code reloads settings while it runs.
+# Only .claude.json is written: the launcher leaves user settings alone.
 written=$(podman run --rm --platform "${PLATFORM}" \
   -e ANTHROPIC_API_KEY="${key}" \
   -e CLAUDE_REAL_EXECUTABLE=/usr/bin/true \
-  "${IMAGE}" /bin/sh -c 'claude; if [ -e "$HOME/.claude/settings.json" ]; then echo settings.json; fi')
-[[ -z "${written}" ]] \
-  || { echo "::error::launcher wrote ${written}"; exit 1; }
+  "${IMAGE}" /bin/sh -c '
+    claude
+    [ -f "$HOME/.claude.json" ] && echo claude.json
+    if [ -e "$HOME/.claude/settings.json" ]; then echo settings.json; fi')
+[[ "${written}" == "claude.json" ]] \
+  || { echo "::error::launcher wrote '${written}', expected only claude.json"; exit 1; }
 
-# The real CLI has to accept the inline settings the launcher passes it.
+# The real CLI has to accept the key and the approved config the launcher leaves.
 version=$(podman run --rm --platform "${PLATFORM}" \
-  -e ANTHROPIC_API_KEY=sk-ant-launcher-test \
+  -e ANTHROPIC_API_KEY="${key}" \
   "${IMAGE}" claude --version)
 [[ "${version}" == "${expected} (Claude Code)" ]] \
   || { echo "::error::claude --version through the launcher: ${version}"; exit 1; }
 
-# A launch without a key leaves the CLI exactly as it was called, so an OAuth,
-# Vertex or Bedrock session never inherits a helper that returns nothing.
-dump=$(launcher_dump -- hello)
-[[ "$(grep '^argv:' <<< "${dump}")" == "argv:hello" ]] \
-  || { echo "::error::launcher changed a keyless launch: $(grep '^argv:' <<< "${dump}")"; exit 1; }
-if grep -q '^CLAUDE_API_KEY=' <<< "${dump}"; then
-  echo "::error::launcher exported CLAUDE_API_KEY without a key"
+# Two launches keep a single approval entry, and an earlier rejection of the
+# key is cleared while approvals for other keys stay.
+config=$(podman run --rm --platform "${PLATFORM}" \
+  -e ANTHROPIC_API_KEY="${key}" \
+  -e SUFFIX="${suffix}" \
+  -e CLAUDE_REAL_EXECUTABLE=/usr/bin/true \
+  "${IMAGE}" /bin/sh -c '
+    printf "{\"customApiKeyResponses\":{\"approved\":[\"other-key\"],\"rejected\":[\"%s\"]}}\n" "${SUFFIX}" > "$HOME/.claude.json"
+    claude
+    claude
+    jq -c . "$HOME/.claude.json"')
+expected_config="{\"customApiKeyResponses\":{\"approved\":[\"other-key\",\"${suffix}\"],\"rejected\":[]}}"
+[[ "${config}" == "${expected_config}" ]] \
+  || { echo "::error::unexpected .claude.json after two launches: ${config}"; exit 1; }
+
+# A real key supplied by the caller keeps Claude Code's approval prompt: the
+# launcher only approves OpenShell placeholders.
+dump=$(launcher_dump ANTHROPIC_API_KEY=sk-ant-launcher-test -- --version)
+grep -qx 'ANTHROPIC_API_KEY=sk-ant-launcher-test' <<< "${dump}" \
+  || { echo "::error::launcher dropped a caller-supplied API key"; exit 1; }
+if grep -q '^approved:' <<< "${dump}"; then
+  echo "::error::launcher pre-approved a caller-supplied API key"
   exit 1
 fi
 
-# A caller that brings its own --settings keeps it, and keeps the key too: the
-# launcher does not add a second flag whose precedence would be ambiguous.
+# A launch without a key leaves the CLI exactly as it was called, so an OAuth,
+# Vertex or Bedrock session never inherits an approval.
+dump=$(launcher_dump -- hello)
+grep -Fqx 'argv:hello' <<< "${dump}" \
+  || { echo "::error::launcher changed a keyless launch: $(grep '^argv:' <<< "${dump}")"; exit 1; }
+if grep -qE '^(ANTHROPIC_API_KEY|CLAUDE_API_KEY|approved):' <<< "${dump}"; then
+  echo "::error::launcher touched the environment or config without a key"
+  exit 1
+fi
+
+# A caller that brings its own --settings keeps it: the launcher adds no flag of
+# its own, and still leaves the key for the CLI to read.
 check_caller_settings() {
   local expected="$1"
   shift
@@ -118,10 +158,8 @@ check_caller_settings() {
     || { echo "::error::launcher rewrote the caller settings ${expected}: $(grep '^argv:' <<< "${dump}")"; exit 1; }
   grep -qx "ANTHROPIC_API_KEY=${key}" <<< "${dump}" \
     || { echo "::error::launcher dropped the key next to a caller ${expected}"; exit 1; }
-  if grep -q '^CLAUDE_API_KEY=' <<< "${dump}"; then
-    echo "::error::launcher exported CLAUDE_API_KEY next to a caller ${expected}"
-    exit 1
-  fi
+  grep -Fqx "approved:[\"${suffix}\"]" <<< "${dump}" \
+    || { echo "::error::launcher skipped the approval next to a caller ${expected}"; exit 1; }
 }
 
 check_caller_settings \
@@ -131,38 +169,24 @@ check_caller_settings \
   '--settings={"model":"claude-sonnet-4-5"}' \
   '--settings={"model":"claude-sonnet-4-5"}'
 
-# The key leaves the environment but must not be replaced by anything else: an
-# explicit ANTHROPIC_AUTH_TOKEN would make Claude Code send Authorization: Bearer,
-# which a gateway fronting a custom base URL may not accept.
-for base_url in default https://gateway.example.com; do
-  envs=(ANTHROPIC_API_KEY=sk-ant-launcher-test)
-  [[ "${base_url}" == default ]] || envs+=("ANTHROPIC_BASE_URL=${base_url}")
-  dump=$(launcher_dump "${envs[@]}" -- )
-  grep -qx 'CLAUDE_API_KEY=sk-ant-launcher-test' <<< "${dump}" \
-    || { echo "::error::launcher did not hand ANTHROPIC_API_KEY to the helper for ${base_url}"; exit 1; }
-  if grep -qE '^ANTHROPIC_(API_KEY|AUTH_TOKEN)=' <<< "${dump}"; then
-    echo "::error::launcher left an ANTHROPIC credential next to the helper for ${base_url}"
-    exit 1
-  fi
-done
-
 # An explicit gateway token still wins over the API key, which the launcher drops
-# so Claude Code does not report an auth conflict, and no helper is installed.
+# so Claude Code does not report an auth conflict. The dropped key is not
+# approved even when it is an OpenShell placeholder.
 dump=$(launcher_dump \
-  ANTHROPIC_API_KEY=sk-ant-launcher-test \
+  ANTHROPIC_API_KEY="${key}" \
   ANTHROPIC_AUTH_TOKEN=sk-ant-caller-token \
   ANTHROPIC_BASE_URL=https://gateway.example.com -- hi)
-[[ "$(grep '^argv:' <<< "${dump}")" == "argv:hi" ]] \
-  || { echo "::error::launcher added a helper next to an explicit ANTHROPIC_AUTH_TOKEN"; exit 1; }
+grep -Fqx 'argv:hi' <<< "${dump}" \
+  || { echo "::error::launcher changed a launch with an explicit ANTHROPIC_AUTH_TOKEN: $(grep '^argv:' <<< "${dump}")"; exit 1; }
 grep -qx 'ANTHROPIC_AUTH_TOKEN=sk-ant-caller-token' <<< "${dump}" \
   || { echo "::error::launcher did not keep the caller ANTHROPIC_AUTH_TOKEN"; exit 1; }
-if grep -qE '^(ANTHROPIC_API_KEY|CLAUDE_API_KEY)=' <<< "${dump}"; then
+if grep -qE '^(ANTHROPIC_API_KEY|CLAUDE_API_KEY|approved):' <<< "${dump}"; then
   echo "::error::launcher kept an API key next to an explicit ANTHROPIC_AUTH_TOKEN"
   exit 1
 fi
 
-# The ACP adapter must spawn the launcher, not the native binary, or ACP
-# sessions would hit the approval prompt again.
+# The ACP adapter must spawn the launcher, not the native binary, so ACP
+# sessions go through the same key handling.
 executable=$(podman run --rm --platform "${PLATFORM}" "${IMAGE}" printenv CLAUDE_CODE_EXECUTABLE)
 [[ "${executable}" == "/usr/local/sbin/claude" ]] \
   || { echo "::error::CLAUDE_CODE_EXECUTABLE is ${executable}, expected /usr/local/sbin/claude"; exit 1; }
