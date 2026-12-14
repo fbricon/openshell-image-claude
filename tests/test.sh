@@ -46,8 +46,9 @@ grep -qx 'renamed=no' <<< "${layout}" \
 
 # Claude Code prompts on first use for an ANTHROPIC_API_KEY it has not been told
 # to trust, and the default answer is No. The launcher pre-approves the
-# OpenShell-managed placeholder in ~/.claude.json, which Claude Code matches by
-# the last 20 characters of the key, and leaves the key in the environment so
+# OpenShell-managed placeholder in Claude Code's global config
+# ($CLAUDE_CONFIG_DIR/.claude.json or ~/.claude.json), which Claude Code matches
+# by the last 20 characters of the key, and leaves the key in the environment so
 # the CLI sends it as x-api-key only. It must not use apiKeyHelper: Claude Code
 # sends a helper value in both the x-api-key and Authorization headers, and
 # OpenShell denies the Authorization copy as credential_placement_mismatch
@@ -70,9 +71,10 @@ launcher_dump() {
 #!/bin/sh
 echo "argv:$*"
 env
-if [ -f "$HOME/.claude.json" ]; then
-  echo "approved:$(jq -c ".customApiKeyResponses.approved // []" "$HOME/.claude.json")"
-  echo "rejected:$(jq -c ".customApiKeyResponses.rejected // []" "$HOME/.claude.json")"
+config="${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json"
+if [ -f "$config" ]; then
+  echo "approved:$(jq -c ".customApiKeyResponses.approved // []" "$config")"
+  echo "rejected:$(jq -c ".customApiKeyResponses.rejected // []" "$config")"
 fi
 STUB
       chmod +x /tmp/stub
@@ -143,10 +145,46 @@ fi
 dump=$(launcher_dump -- hello)
 grep -Fqx 'argv:hello' <<< "${dump}" \
   || { echo "::error::launcher changed a keyless launch: $(grep '^argv:' <<< "${dump}")"; exit 1; }
-if grep -qE '^(ANTHROPIC_API_KEY|CLAUDE_API_KEY|approved):' <<< "${dump}"; then
+if grep -qE '^(ANTHROPIC_API_KEY=|CLAUDE_API_KEY=|approved:)' <<< "${dump}"; then
   echo "::error::launcher touched the environment or config without a key"
   exit 1
 fi
+
+# Claude Code reads its global config from $CLAUDE_CONFIG_DIR/.claude.json when
+# that variable is set, so the approval must land there and $HOME must stay
+# untouched.
+custom=$(podman run --rm --platform "${PLATFORM}" \
+  -e ANTHROPIC_API_KEY="${key}" \
+  -e CLAUDE_REAL_EXECUTABLE=/usr/bin/true \
+  "${IMAGE}" /bin/sh -c '
+    mkdir -p "$HOME/custom"
+    CLAUDE_CONFIG_DIR="$HOME/custom" claude
+    jq -c . "$HOME/custom/.claude.json"
+    if [ -e "$HOME/.claude.json" ]; then echo home-written; fi')
+expected_custom="{\"customApiKeyResponses\":{\"approved\":[\"${suffix}\"],\"rejected\":[]}}"
+[[ "${custom}" == "${expected_custom}" ]] \
+  || { echo "::error::unexpected CLAUDE_CONFIG_DIR config: ${custom}"; exit 1; }
+
+# A symlinked config keeps its link, and the file it names keeps its mode and
+# gets the approval: the launcher must not replace the link with a new file.
+symlinked=$(podman run --rm --platform "${PLATFORM}" \
+  -e ANTHROPIC_API_KEY="${key}" \
+  -e CLAUDE_REAL_EXECUTABLE=/usr/bin/true \
+  "${IMAGE}" /bin/sh -c '
+    mkdir -p "$HOME/linked"
+    printf "{}\n" > "$HOME/linked/config.json"
+    chmod 600 "$HOME/linked/config.json"
+    ln -s config.json "$HOME/linked/.claude.json"
+    CLAUDE_CONFIG_DIR="$HOME/linked" claude
+    echo "link=$(readlink "$HOME/linked/.claude.json")"
+    echo "mode=$(stat -c %a "$HOME/linked/config.json")"
+    echo "approved:$(jq -c ".customApiKeyResponses.approved" "$HOME/linked/config.json")"')
+grep -qx 'link=config.json' <<< "${symlinked}" \
+  || { echo "::error::launcher replaced the config symlink: ${symlinked}"; exit 1; }
+grep -qx 'mode=600' <<< "${symlinked}" \
+  || { echo "::error::launcher changed the config mode: ${symlinked}"; exit 1; }
+grep -Fqx "approved:[\"${suffix}\"]" <<< "${symlinked}" \
+  || { echo "::error::launcher did not approve through the symlink: ${symlinked}"; exit 1; }
 
 # A caller that brings its own --settings keeps it: the launcher adds no flag of
 # its own, and still leaves the key for the CLI to read.
@@ -180,7 +218,7 @@ grep -Fqx 'argv:hi' <<< "${dump}" \
   || { echo "::error::launcher changed a launch with an explicit ANTHROPIC_AUTH_TOKEN: $(grep '^argv:' <<< "${dump}")"; exit 1; }
 grep -qx 'ANTHROPIC_AUTH_TOKEN=sk-ant-caller-token' <<< "${dump}" \
   || { echo "::error::launcher did not keep the caller ANTHROPIC_AUTH_TOKEN"; exit 1; }
-if grep -qE '^(ANTHROPIC_API_KEY|CLAUDE_API_KEY|approved):' <<< "${dump}"; then
+if grep -qE '^(ANTHROPIC_API_KEY=|CLAUDE_API_KEY=|approved:)' <<< "${dump}"; then
   echo "::error::launcher kept an API key next to an explicit ANTHROPIC_AUTH_TOKEN"
   exit 1
 fi

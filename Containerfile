@@ -39,19 +39,19 @@ RUN set -eux; \
     bun install; \
     bun build --compile src/index.ts --outfile /mnt/rootfs/usr/local/bin/claude-agent-acp
 
-# jq lets the launcher record the API key approval in ~/.claude.json. The image
-# has no other JSON editor, and doing it in shell would corrupt the file Claude
-# Code and Kaiden share. See claude-launcher.sh.
+# jq lets the launcher record the API key approval in Claude Code's global
+# config. The image has no other JSON editor, and doing it in shell would corrupt
+# the file Claude Code and Kaiden share. See claude-launcher.sh.
 RUN dnf install --installroot /mnt/rootfs --setopt=reposdir=/etc/yum.repos.d/ \
         jq \
         --releasever 10 --setopt install_weak_deps=false --nodocs -y && \
     dnf --installroot /mnt/rootfs clean all
 
 # Route claude invocations through the launcher: it pre-approves the
-# OpenShell-managed API key in ~/.claude.json, so the CLI does not stop at its
-# API key approval prompt and still sends the key as x-api-key only. It must not
-# use apiKeyHelper, whose value reaches both the x-api-key and Authorization
-# headers, because OpenShell denies the extra Authorization copy as
+# OpenShell-managed API key in Claude Code's global config, so the CLI does not
+# stop at its API key approval prompt and still sends the key as x-api-key only.
+# It must not use apiKeyHelper, whose value reaches both the x-api-key and
+# Authorization headers, because OpenShell denies the extra Authorization copy as
 # credential_placement_mismatch (kaiden#3415). See claude-launcher.sh.
 #
 # The launcher lives in /usr/local/sbin, which comes before /usr/local/bin in
