@@ -23,6 +23,9 @@ name: publish-fork
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - publish/**
 
 jobs:
   build:
