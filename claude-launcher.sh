@@ -51,32 +51,13 @@ set -eu
 # Claude Code remembers an API key approval by the last 20 characters of the key.
 APPROVAL_LENGTH=20
 
-# Take a mkdir lock for the config update. Replacing the config is atomic, but
-# the read-modify-write is not: two launches sharing the config can both read it
-# and the last replacement drops the other approval. mkdir is the only lock
-# primitive in the image, and the update takes milliseconds, so a lock older
-# than a few seconds belongs to a launch that was killed.
-lock_config() {
-    lock=$1
-    tries=0
-    while ! mkdir "${lock}" 2>/dev/null; do
-        if [ "${tries}" -lt 20 ]; then
-            tries=$((tries + 1))
-            sleep 0.1
-            continue
-        fi
-        age=$(( $(date +%s) - $(stat -c %Y "${lock}" 2>/dev/null || date +%s) ))
-        [ "${age}" -gt 5 ] || return 1
-        rm -rf "${lock}"
-        tries=0
-    done
-}
-
 # Replace the config with one that approves the key suffix and no longer rejects
-# it, keeping the file's mode. Returns non-zero when it cannot be rewritten.
+# it, creating it when it is missing and keeping its mode. Returns non-zero when
+# it cannot be rewritten.
 write_approval() {
     config=$1
     suffix=$2
+    [ -f "${config}" ] || printf '{}\n' > "${config}" || return 1
     mode=$(stat -c %a "${config}" 2>/dev/null || printf 600)
     tmp=$(mktemp "${config}.XXXXXX") || return 1
     if jq --arg key "${suffix}" '
@@ -92,26 +73,26 @@ write_approval() {
 
 # Record an approval for the key in the global config Claude Code reads,
 # $CLAUDE_CONFIG_DIR/.claude.json or $HOME/.claude.json, and drop any earlier
-# rejection of the same key. A missing jq or an unreadable file is not fatal: the
-# CLI then falls back to asking for approval.
+# rejection of the same key. Creating and rewriting the file both happen while
+# holding flock on a sibling lock file: the kernel drops the lock when a launch
+# dies, so concurrent launches sharing a config keep each other's approvals and a
+# launch that was killed cannot wedge the file. A missing jq or an unreadable
+# file is not fatal: the CLI then falls back to asking for approval.
 approve_placeholder() {
     key=$1
     config_dir="${CLAUDE_CONFIG_DIR:-${HOME:-}}"
     [ -n "${config_dir}" ] || return 0
     config="${config_dir}/.claude.json"
-    suffix=$(printf %s "${key}" | tail -c "${APPROVAL_LENGTH}")
-    [ -f "${config}" ] || printf '{}\n' > "${config}" || return 0
     # Write through a symlink to the file it names: replacing the link would drop
     # its target, and stat would report the link's mode instead of the file's.
     config=$(readlink -f "${config}" 2>/dev/null) || return 0
-    if ! lock_config "${config}.lock"; then
-        printf 'claude-launcher: could not lock %s, leaving the approval to Claude Code\n' "${config}" >&2
+    suffix=$(printf %s "${key}" | tail -c "${APPROVAL_LENGTH}")
+    # The lock belongs to a subshell, so the CLI this launcher execs inherits
+    # neither the descriptor nor the lock.
+    if ( flock -w 5 9 && write_approval "${config}" "${suffix}" ) 9>>"${config}.lock"; then
         return 0
     fi
-    if ! write_approval "${config}" "${suffix}"; then
-        printf 'claude-launcher: could not pre-approve ANTHROPIC_API_KEY in %s\n' "${config}" >&2
-    fi
-    rmdir "${config}.lock" 2>/dev/null || true
+    printf 'claude-launcher: could not pre-approve ANTHROPIC_API_KEY in %s\n' "${config}" >&2
 }
 
 # An explicit gateway token wins over the API key inside Claude Code; drop the

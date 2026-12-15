@@ -40,10 +40,12 @@ RUN set -eux; \
     bun build --compile src/index.ts --outfile /mnt/rootfs/usr/local/bin/claude-agent-acp
 
 # jq lets the launcher record the API key approval in Claude Code's global
-# config. The image has no other JSON editor, and doing it in shell would corrupt
-# the file Claude Code and Kaiden share. See claude-launcher.sh.
+# config, and util-linux-core provides the flock that serializes concurrent
+# launches. The image has no other JSON editor, and doing it in shell would
+# corrupt the file Claude Code and Kaiden share. See claude-launcher.sh.
 RUN dnf install --installroot /mnt/rootfs --setopt=reposdir=/etc/yum.repos.d/ \
         jq \
+        util-linux-core \
         --releasever 10 --setopt install_weak_deps=false --nodocs -y && \
     dnf --installroot /mnt/rootfs clean all
 

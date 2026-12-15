@@ -186,6 +186,21 @@ grep -qx 'mode=600' <<< "${symlinked}" \
 grep -Fqx "approved:[\"${suffix}\"]" <<< "${symlinked}" \
   || { echo "::error::launcher did not approve through the symlink: ${symlinked}"; exit 1; }
 
+# Concurrent launches sharing a config serialize the read-modify-write, so none
+# of the approvals is dropped.
+concurrent=$(podman run --rm --platform "${PLATFORM}" \
+  -e CLAUDE_REAL_EXECUTABLE=/usr/bin/true \
+  "${IMAGE}" /bin/sh -c '
+    i=0
+    while [ "${i}" -lt 6 ]; do
+      ( ANTHROPIC_API_KEY="openshell:resolve:env:sharedsecret${i}" claude ) &
+      i=$((i+1))
+    done
+    wait
+    jq -c ".customApiKeyResponses.approved | length" "$HOME/.claude.json"')
+[[ "${concurrent}" == "6" ]] \
+  || { echo "::error::concurrent launches kept ${concurrent} of 6 approvals"; exit 1; }
+
 # A caller that brings its own --settings keeps it: the launcher adds no flag of
 # its own, and still leaves the key for the CLI to read.
 check_caller_settings() {
