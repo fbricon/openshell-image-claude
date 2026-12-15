@@ -104,6 +104,7 @@ written=$(podman run --rm --platform "${PLATFORM}" \
   "${IMAGE}" /bin/sh -c '
     claude
     [ -f "$HOME/.claude.json" ] && echo claude.json
+    if [ -e "$HOME/.claude.json.lock" ]; then echo claude.json.lock; fi
     if [ -e "$HOME/.claude/settings.json" ]; then echo settings.json; fi')
 [[ "${written}" == "claude.json" ]] \
   || { echo "::error::launcher wrote '${written}', expected only claude.json"; exit 1; }

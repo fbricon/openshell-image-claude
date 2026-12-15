@@ -74,22 +74,23 @@ write_approval() {
 # Record an approval for the key in the global config Claude Code reads,
 # $CLAUDE_CONFIG_DIR/.claude.json or $HOME/.claude.json, and drop any earlier
 # rejection of the same key. Creating and rewriting the file both happen while
-# holding flock on a sibling lock file: the kernel drops the lock when a launch
-# dies, so concurrent launches sharing a config keep each other's approvals and a
-# launch that was killed cannot wedge the file. A missing jq or an unreadable
-# file is not fatal: the CLI then falls back to asking for approval.
+# holding flock on the config directory, so concurrent launches sharing a config
+# keep each other's approvals; the kernel drops the lock when a launch dies, so
+# there is no lock file to create and nothing to recover. A missing jq or an
+# unreadable file is not fatal: the CLI then falls back to asking for approval.
 approve_placeholder() {
     key=$1
     config_dir="${CLAUDE_CONFIG_DIR:-${HOME:-}}"
     [ -n "${config_dir}" ] || return 0
+    config_dir=$(readlink -f "${config_dir}" 2>/dev/null) || return 0
     config="${config_dir}/.claude.json"
     # Write through a symlink to the file it names: replacing the link would drop
     # its target, and stat would report the link's mode instead of the file's.
     config=$(readlink -f "${config}" 2>/dev/null) || return 0
     suffix=$(printf %s "${key}" | tail -c "${APPROVAL_LENGTH}")
-    # The lock belongs to a subshell, so the CLI this launcher execs inherits
-    # neither the descriptor nor the lock.
-    if ( flock -w 5 9 && write_approval "${config}" "${suffix}" ) 9>>"${config}.lock"; then
+    # A subshell holds the lock, so the CLI this launcher execs inherits neither
+    # the descriptor nor the lock.
+    if ( flock -w 5 9 && write_approval "${config}" "${suffix}" ) 9<"${config_dir}"; then
         return 0
     fi
     printf 'claude-launcher: could not pre-approve ANTHROPIC_API_KEY in %s\n' "${config}" >&2
