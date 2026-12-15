@@ -40,12 +40,18 @@ RUN set -eux; \
     bun build --compile src/index.ts --outfile /mnt/rootfs/usr/local/bin/claude-agent-acp
 
 # jq lets the launcher record the API key approval in Claude Code's global
-# config. The image has no other JSON editor, and doing it in shell would corrupt
-# the file Claude Code and Kaiden share. See claude-launcher.sh.
+# config. The image has no other JSON editor, and doing it in shell would
+# corrupt the file Claude Code and Kaiden share. See claude-launcher.sh.
 RUN dnf install --installroot /mnt/rootfs --setopt=reposdir=/etc/yum.repos.d/ \
         jq \
         --releasever 10 --setopt install_weak_deps=false --nodocs -y && \
     dnf --installroot /mnt/rootfs clean all
+
+# flock serializes concurrent launchers around the config read-modify-write. Only
+# the binary is needed -- it links libc alone -- so copy it out of util-linux-core
+# rather than installing the whole 4 MB package in the image.
+RUN dnf install -y util-linux-core && \
+    install -D -m 0755 /usr/bin/flock /mnt/rootfs/usr/bin/flock
 
 # Route claude invocations through the launcher: it pre-approves the
 # OpenShell-managed API key in Claude Code's global config, so the CLI does not
